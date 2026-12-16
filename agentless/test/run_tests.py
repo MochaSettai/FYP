@@ -1,29 +1,23 @@
 import json
 import os
-import platform
 import re
 import resource
 import traceback
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import Any
 
 import docker
 from swebench.harness.constants import (
-    FAIL_TO_PASS,
-    KEY_INSTANCE_ID,
-    MAP_REPO_VERSION_TO_SPECS,
-    PASS_TO_PASS,
-    USE_X86,
-    SWEbenchInstance,
+    END_TEST_OUTPUT,
+    RUN_EVALUATION_LOG_DIR,
+    START_TEST_OUTPUT,
 )
-from swebench.harness.docker_build import build_env_images
 from swebench.harness.run_evaluation import get_dataset_from_preds, run_instance
-from swebench.harness.test_spec import (
-    TestSpec,
-    make_env_script_list,
-    make_repo_script_list,
+from swebench.harness.utils import (
+    make_test_spec,
+    parse_eval_script,
+    record_test_exit_code,
 )
-from swebench.harness.utils import get_test_directives
+from swebench.types import TestSpec
 from tqdm import tqdm
 
 OPEN_FILE_LIMIT = 4096
@@ -45,6 +39,54 @@ index 0000000..e69de29
 @@ -0,0 +1 @@
 +# This is a commented out line
 """
+
+
+# swebench >= 5 evaluates against the SWE-bench/* datasets, whose instances carry
+# a pre-built Docker `image` and a ready-made `eval_script`. The princeton-nlp/*
+# datasets Agentless loads elsewhere have the same instances without those fields.
+HARNESS_DATASETS = {
+    "princeton-nlp/SWE-bench_Lite": "SWE-bench/SWE-bench_Lite",
+    "princeton-nlp/SWE-bench_Verified": "SWE-bench/SWE-bench_Verified",
+}
+
+HEREDOC_DELIMITER = "EOF_114329324912"
+
+
+def harness_dataset_name(dataset_name):
+    return HARNESS_DATASETS.get(dataset_name, dataset_name)
+
+
+def instance_log_dir(run_id, instance_id):
+    # run_instance logs to <RUN_EVALUATION_LOG_DIR>/<run_id>/<model_name_or_path>/<id>;
+    # every prediction built here uses model_name_or_path "test"
+    return os.path.join(str(RUN_EVALUATION_LOG_DIR), run_id, "test", instance_id)
+
+
+def split_eval_script(instance):
+    """
+    Split a dataset eval_script into (setup commands, test commands).
+
+    The script is: setup, `git checkout <base> <test files>`, apply the gold
+    test patch, START marker, test command(s), END marker, reset. The setup is
+    everything before that checkout; the test commands sit between the markers.
+    """
+    lines = parse_eval_script(instance["eval_script"])
+    start = next(i for i, l in enumerate(lines) if START_TEST_OUTPUT in l)
+    end = next(i for i, l in enumerate(lines) if END_TEST_OUTPUT in l)
+    reset_prefix = f"git checkout {instance['base_commit']} "
+    reset = max(
+        i for i, l in enumerate(lines[:start]) if l.startswith(reset_prefix)
+    )
+    return lines[:reset], lines[start + 1 : end]
+
+
+def wrap_test_commands(setup, test_commands):
+    return record_test_exit_code(
+        setup
+        + [f": '{START_TEST_OUTPUT}'"]
+        + test_commands
+        + [f": '{END_TEST_OUTPUT}'"]
+    )
 
 
 def remove_ansi_sequences(input_string):
@@ -114,193 +156,52 @@ def extract_resolved_info(directory_path):
     return result
 
 
-def make_reproduction_sec(instance: SWEbenchInstance) -> TestSpec:
+def reproduction_verdict(run_id, instance_id, testing_patches):
+    """
+    Judge a reproduction run by what reproduce_bug.py printed, not by harness
+    grading (there are no repo tests to grade). On the original repo
+    (testing_patches) the test must reproduce the issue; with a patch it must
+    report it resolved.
+    """
+    if testing_patches:
+        expected_output = "Issue reproduced"
+        other_patterns = ["Issue resolved", "Other issues"]
+    else:
+        expected_output = "Issue resolved"
+        other_patterns = ["Issue reproduced", "Other issues"]
+    path_to_log = os.path.join(instance_log_dir(run_id, instance_id), "test_output.txt")
+    return txt_file_contains_string(
+        path_to_log, expected_output, other_patterns=other_patterns
+    )
+
+
+def make_reproduction_sec(instance) -> TestSpec:
+    """Run the generated reproduce_bug.py instead of the repo's tests."""
     if isinstance(instance, TestSpec):
         return instance
-    instance_id = instance[KEY_INSTANCE_ID]
-    repo = instance["repo"]
-    version = instance["version"]
-    base_commit = instance["base_commit"]
-    production_test = instance["production_test"]
-
-    def _from_json_or_obj(key: str) -> Any:
-        """If key points to string, load with json"""
-        if isinstance(instance[key], str):
-            return json.loads(instance[key])
-        return instance[key]
-
-    pass_to_pass = _from_json_or_obj(PASS_TO_PASS)
-    fail_to_pass = _from_json_or_obj(FAIL_TO_PASS)
-
-    env_name = "testbed"
-    repo_directory = f"/{env_name}"
-    specs = MAP_REPO_VERSION_TO_SPECS[repo][version]
-
-    repo_script_list = make_repo_script_list(
-        specs, repo, repo_directory, base_commit, env_name
+    spec = make_test_spec(instance)
+    setup, _ = split_eval_script(instance)
+    apply_reproduce_test_command = (
+        f"git apply -v - <<'{HEREDOC_DELIMITER}'\n"
+        f"{instance['production_test']}\n{HEREDOC_DELIMITER}"
     )
-    env_script_list = make_env_script_list(instance, specs, env_name)
-    eval_script_list = make_reproduction_script_list(
-        instance, specs, env_name, repo_directory, base_commit, production_test
+    spec.eval_script_list = wrap_test_commands(
+        setup + [apply_reproduce_test_command], ["python3 reproduce_bug.py"]
     )
-    if platform.machine() in {"aarch64", "arm64"}:
-        # use arm64 unless explicitly specified
-        arch = "arm64" if instance_id not in USE_X86 else "x86_64"
-    else:
-        arch = "x86_64"
-
-    return TestSpec(
-        instance_id=instance_id,
-        repo=repo,
-        env_script_list=env_script_list,
-        repo_script_list=repo_script_list,
-        eval_script_list=eval_script_list,
-        version=version,
-        arch=arch,
-        FAIL_TO_PASS=fail_to_pass,
-        PASS_TO_PASS=pass_to_pass,
-    )
+    return spec
 
 
-def make_reproduction_script_list(
-    instance, specs, env_name, repo_directory, base_commit, reproduce_patch
-):
+def make_regression_spec(instance) -> TestSpec:
     """
-    Applies new production tests and run tests
+    Run the instance's test command on the repo's existing tests, i.e. without
+    the gold test patch, so PASS_TO_PASS holds tests that pass in the original repo.
     """
-    # Reset test files to the state they should be in before the patch.
-    reset_tests_command = f"git checkout {base_commit}"
-
-    HEREDOC_DELIMITER = "EOF_114329324912"
-    fake_apply_test_patch_command = (
-        f"git apply -v - <<'{HEREDOC_DELIMITER}'\n{NOOP_PATCH_2}\n{HEREDOC_DELIMITER}"
-    )
-
-    apply_reproduce_test_command = f"git apply -v - <<'{HEREDOC_DELIMITER}'\n{reproduce_patch}\n{HEREDOC_DELIMITER}"
-    reproduce_test_command = "python3 reproduce_bug.py"
-
-    eval_commands = [
-        f"source /opt/miniconda3/bin/activate",
-        f"conda activate {env_name}",
-        f"cd {repo_directory}",
-    ]
-    if "eval_commands" in specs:
-        eval_commands += specs["eval_commands"]
-    eval_commands += [
-        f"git config --global --add safe.directory {repo_directory}",  # for nonroot user
-        f"cd {repo_directory}",
-        # This is just informational, so we have a record
-        f"git status",
-        f"git show",
-        f"git diff {base_commit}",
-        "source /opt/miniconda3/bin/activate",
-        f"conda activate {env_name}",
-    ]
-    if "install" in specs:
-        eval_commands.append(specs["install"])
-    eval_commands += [
-        reset_tests_command,
-        fake_apply_test_patch_command,  # If we don't apply some sort of patch the harness won't return the tests which passed
-        apply_reproduce_test_command,
-        reproduce_test_command,
-        # reset_tests_command,
-    ]
-    return eval_commands
-
-
-def make_regression_spec(instance: SWEbenchInstance) -> TestSpec:
     if isinstance(instance, TestSpec):
         return instance
-    instance_id = instance[KEY_INSTANCE_ID]
-    repo = instance["repo"]
-    version = instance["version"]
-    base_commit = instance["base_commit"]
-
-    def _from_json_or_obj(key: str) -> Any:
-        """If key points to string, load with json"""
-        if isinstance(instance[key], str):
-            return json.loads(instance[key])
-        return instance[key]
-
-    pass_to_pass = _from_json_or_obj(PASS_TO_PASS)
-    fail_to_pass = _from_json_or_obj(FAIL_TO_PASS)
-
-    env_name = "testbed"
-    repo_directory = f"/{env_name}"
-    specs = MAP_REPO_VERSION_TO_SPECS[repo][version]
-
-    repo_script_list = make_repo_script_list(
-        specs, repo, repo_directory, base_commit, env_name
-    )
-    env_script_list = make_env_script_list(instance, specs, env_name)
-    eval_script_list = make_regression_script_list(
-        instance, specs, env_name, repo_directory, base_commit
-    )
-    if platform.machine() in {"aarch64", "arm64"}:
-        # use arm64 unless explicitly specified
-        arch = "arm64" if instance_id not in USE_X86 else "x86_64"
-    else:
-        arch = "x86_64"
-
-    return TestSpec(
-        instance_id=instance_id,
-        repo=repo,
-        env_script_list=env_script_list,
-        repo_script_list=repo_script_list,
-        eval_script_list=eval_script_list,
-        version=version,
-        arch=arch,
-        FAIL_TO_PASS=fail_to_pass,  # Remove the fail to pass cases
-        PASS_TO_PASS=pass_to_pass,
-    )
-
-
-def make_regression_script_list(instance, specs, env_name, repo_directory, base_commit):
-    """
-    Applies the test patch and runs the tests.
-    """
-    # Reset test files to the state they should be in before the patch.
-    reset_tests_command = f"git checkout {base_commit}"
-
-    HEREDOC_DELIMITER = "EOF_114329324912"
-    fake_apply_test_patch_command = (
-        f"git apply -v - <<'{HEREDOC_DELIMITER}'\n{NOOP_PATCH_2}\n{HEREDOC_DELIMITER}"
-    )
-
-    test_command = " ".join(
-        [
-            MAP_REPO_VERSION_TO_SPECS[instance["repo"]][instance["version"]][
-                "test_cmd"
-            ],
-            *get_test_directives(instance),
-        ]
-    )
-    eval_commands = [
-        "source /opt/miniconda3/bin/activate",
-        f"conda activate {env_name}",
-        f"cd {repo_directory}",
-    ]
-    if "eval_commands" in specs:
-        eval_commands += specs["eval_commands"]
-    eval_commands += [
-        f"git config --global --add safe.directory {repo_directory}",  # for nonroot user
-        f"cd {repo_directory}",
-        # This is just informational, so we have a record
-        "git status",
-        "git show",
-        f"git diff {base_commit}",
-        "source /opt/miniconda3/bin/activate",
-        f"conda activate {env_name}",
-    ]
-    if "install" in specs:
-        eval_commands.append(specs["install"])
-    eval_commands += [
-        reset_tests_command,
-        fake_apply_test_patch_command,  # If we don't apply some sort of patch the harness won't return the tests which passed
-        test_command,
-        reset_tests_command,
-    ]
-    return eval_commands
+    spec = make_test_spec(instance)
+    setup, test_commands = split_eval_script(instance)
+    spec.eval_script_list = wrap_test_commands(setup, test_commands)
+    return spec
 
 
 def rearrange_patches(test_specs):
@@ -346,6 +247,7 @@ def run_reproduction_tests(
         model_patches
     ), "There must be the same number of instance_ids as model patches"
     resource.setrlimit(resource.RLIMIT_NOFILE, (OPEN_FILE_LIMIT, OPEN_FILE_LIMIT))
+    dataset_name = harness_dataset_name(dataset_name)
 
     instance_to_reproduction_code = create_instance_test_dict(test_jsonl)
 
@@ -353,7 +255,6 @@ def run_reproduction_tests(
 
     split = "test"
     client = docker.from_env()
-    force_rebuild = False
 
     predictions = {}
 
@@ -376,14 +277,13 @@ def run_reproduction_tests(
                 "instance_id": one_instance_id,
             }
 
+    # images are pre-built; run_instance pulls them on first use
     instances = get_dataset_from_preds(
-        dataset_name, split, instance_ids, predictions, run_id
+        dataset_name, split, instance_ids, predictions, run_id, rewrite_reports=False
     )
 
     if not instances:
         print("No instances to run.")
-    else:
-        build_env_images(client, instances, force_rebuild, max_workers)
 
     no_f2p_instances = []
 
@@ -403,18 +303,9 @@ def run_reproduction_tests(
 
     test_specs = rearrange_patches(test_specs)
 
-    instance_image_ids = {x.instance_image_key for x in test_specs}
-    existing_images = {
-        tag
-        for i in client.images.list(all=True)
-        for tag in i.tags
-        if tag in instance_image_ids
-    }
-    print(f"Found {len(existing_images)} existing instance images. Will reuse them.")
-
     # Load in previously evaluated results
     resolved_dict = extract_resolved_info(
-        os.path.join("logs", "run_evaluation", run_id, "test")
+        os.path.join(str(RUN_EVALUATION_LOG_DIR), run_id, "test")
     )
 
     if instances_to_run:
@@ -445,43 +336,41 @@ def run_reproduction_tests(
                     run_instance,
                     test_spec,
                     predictions[test_spec.instance_id],
-                    False,  # do not remove them.
-                    force_rebuild,
                     client,
                     run_id,
                     timeout,
-                ): None
+                ): test_spec.instance_id
                 for test_spec in test_specs
                 if test_spec.instance_id in ids
             }
             # Wait for each future to complete
             for future in as_completed(futures):
                 pbar.update(1)
-                result = future.result()
-                if result:
-                    instance_id = result[0]
-                    resolved = result[1][instance_id]["resolved"]
-                    resolved_dict[instance_id] = resolved
-                    # See if the tests ran successfully
-                    if testing_patches:
-                        expected_output = "Issue reproduced"
-                        other_patterns = ["Issue resolved", "Other issues"]
-                    else:
-                        expected_output = "Issue resolved"
-                        other_patterns = ["Issue reproduced", "Other issues"]
-                    path_to_log = f"logs/run_evaluation/{run_id}/{split}/{instance_id}/test_output.txt"
-                    passes_tests = txt_file_contains_string(
-                        path_to_log, expected_output, other_patterns=other_patterns
-                    )
-                    results[instance_id] = passes_tests
+                instance_id = futures[future]
                 try:
-                    # Update progress bar, check if instance ran successfully
                     future.result()
-                except Exception as e:
+                except Exception:
                     traceback.print_exc()
                     results[instance_id] = False
-                    resolved_dict[instance_id] = False
                     continue
+                results[instance_id] = reproduction_verdict(
+                    run_id, instance_id, testing_patches
+                )
+
+    # Instances skipped above still need a verdict: ones already run under this
+    # run_id (read the existing log), and ones with an empty patch (they fail).
+    for index, instance_id in enumerate(instance_ids):
+        if instance_id in results:
+            continue
+        if apply_model_patch and not testing_patches and model_patches[index] == "":
+            results[instance_id] = False
+            continue
+        if os.path.isfile(
+            os.path.join(instance_log_dir(run_id, instance_id), "test_output.txt")
+        ):
+            results[instance_id] = reproduction_verdict(
+                run_id, instance_id, testing_patches
+            )
 
     print("All instances run.")
     return results
@@ -502,12 +391,12 @@ def run_tests(
         model_patches
     ), "There must be the same number of instance_ids as model patches"
     resource.setrlimit(resource.RLIMIT_NOFILE, (OPEN_FILE_LIMIT, OPEN_FILE_LIMIT))
+    dataset_name = harness_dataset_name(dataset_name)
 
     print(f"Using run_id: {run_id}")
 
     split = "test"
     client = docker.from_env()
-    force_rebuild = False
 
     predictions = {}
 
@@ -522,15 +411,14 @@ def run_tests(
             "instance_id": one_instance_id,
         }
 
+    # images are pre-built; run_instance pulls them on first use
     instances = get_dataset_from_preds(
-        dataset_name, split, instance_ids, predictions, run_id
+        dataset_name, split, instance_ids, predictions, run_id, rewrite_reports=False
     )
 
     print(f"Running {len(instances)} unevaluated instances...")
     if not instances:
         print("No instances to run.")
-    else:
-        build_env_images(client, instances, force_rebuild, max_workers)
 
     instance_test_dict = {}
 
@@ -562,18 +450,9 @@ def run_tests(
 
     test_specs = rearrange_patches(test_specs)
 
-    instance_image_ids = {x.instance_image_key for x in test_specs}
-    existing_images = {
-        tag
-        for i in client.images.list(all=True)
-        for tag in i.tags
-        if tag in instance_image_ids
-    }
-    print(f"Found {len(existing_images)} existing instance images. Will reuse them.")
-
     # Load in previously evaluated results
     resolved_dict = extract_resolved_info(
-        os.path.join("logs", "run_evaluation", run_id, "test")
+        os.path.join(str(RUN_EVALUATION_LOG_DIR), run_id, "test")
     )
 
     if instances_to_run:
@@ -600,31 +479,25 @@ def run_tests(
                     run_instance,
                     test_spec,
                     predictions[test_spec.instance_id],
-                    False,  # do not remove them.
-                    force_rebuild,
                     client,
                     run_id,
                     timeout,
-                ): None
+                ): test_spec.instance_id
                 for test_spec in test_specs
                 if test_spec.instance_id in ids
             }
             # Wait for each future to complete
             for future in as_completed(futures):
                 pbar.update(1)
-                result = future.result()
-                if result:
-                    instance_id = result[0]
-                    resolved = result[1][instance_id]["resolved"]
-                    resolved_dict[instance_id] = resolved
+                instance_id = futures[future]
                 try:
-                    # Update progress bar, check if instance ran successfully
-                    future.result()
-                except Exception as e:
+                    result = future.result()
+                except Exception:
                     traceback.print_exc()
-                    results[instance_id] = False  # Or handle the error case as needed
                     resolved_dict[instance_id] = False
                     continue
+                if result:
+                    resolved_dict[instance_id] = result[1][instance_id]["resolved"]
 
     print("All instances run.")
     return resolved_dict

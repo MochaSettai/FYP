@@ -42,7 +42,7 @@ def localize_irrelevant_instance(
     logger.info(f"================ localize {instance_id} ================")
 
     bench_data = [x for x in swe_bench_data if x["instance_id"] == instance_id][0]
-    problem_statement = bench_data["problem_statement"]
+    problem_statement = bench_data["problem_statement"] # reading the issue
     structure = get_repo_structure(
         instance_id, bug["repo"], bug["base_commit"], "playground"
     )

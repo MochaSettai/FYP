@@ -4,24 +4,31 @@ import os
 
 import jsonlines
 from datasets import load_dataset
-from swebench.harness.constants import (
-    FAIL_TO_PASS,
-    KEY_INSTANCE_ID,
-    PASS_TO_PASS,
-    TestStatus,
-)
+from swebench.harness.constants import FAIL_TO_PASS, PASS_TO_PASS, TestStatus
 from swebench.harness.grading import get_eval_tests_report, get_logs_eval
+from swebench.harness.utils import load_swebench_dataset
 
-from agentless.test.run_tests import run_tests
+from agentless.test.run_tests import (
+    harness_dataset_name,
+    instance_log_dir,
+    make_regression_spec,
+    run_tests,
+)
 
 
-def rewrite_report(instance_id, input_folder_path, regression_tests):
+def load_regression_specs(dataset, instance_ids):
+    """TestSpecs for parsing logs: swebench >= 5 picks the log parser from the spec."""
+    instances = load_swebench_dataset(harness_dataset_name(dataset), "test", instance_ids)
+    return {i["instance_id"]: make_regression_spec(dict(i)) for i in instances}
 
-    log_path = f"{input_folder_path}/test/{instance_id}/test_output.txt"
-    eval_sm, found = get_logs_eval(log_path)
+
+def rewrite_report(instance_id, run_id, regression_tests, test_spec):
+
+    log_path = f"{instance_log_dir(run_id, instance_id)}/test_output.txt"
+    eval_sm, found = get_logs_eval(test_spec, log_path)
 
     eval_ref = {
-        KEY_INSTANCE_ID: instance_id,
+        "instance_id": instance_id,
         FAIL_TO_PASS: [],
         PASS_TO_PASS: regression_tests[instance_id],
     }
@@ -31,17 +38,16 @@ def rewrite_report(instance_id, input_folder_path, regression_tests):
     return report["PASS_TO_PASS"]["failure"]
 
 
-def save_passing_tests(output_jsonl_path, input_folder_path, dataset):
-    ds = load_dataset(dataset)
+def save_passing_tests(output_jsonl_path, run_id, dataset, instance_ids):
+    test_specs = load_regression_specs(dataset, instance_ids)
 
     with jsonlines.open(output_jsonl_path, mode="w") as writer:
-        for entry in ds["test"]:
-            instance_id = entry["instance_id"]
+        for instance_id, test_spec in test_specs.items():
 
-            log_path = f"{input_folder_path}/test/{instance_id}/test_output.txt"
+            log_path = f"{instance_log_dir(run_id, instance_id)}/test_output.txt"
             try:
                 # obtain the list of tests that were ran
-                eval_sm, found = get_logs_eval(log_path)
+                eval_sm, found = get_logs_eval(test_spec, log_path)
             except FileNotFoundError:
                 print(f"File not found: {log_path}")
                 continue
@@ -132,6 +138,9 @@ def _run_regression(args):
 
         regression_dict = {}
         instance_test_dict = {}
+        test_specs = load_regression_specs(
+            args.dataset, [d["instance_id"] for d in data_lines]
+        )
 
         with open(args.regression_tests, "r") as file:
             for line in file:
@@ -143,12 +152,13 @@ def _run_regression(args):
         for data in data_lines:
             instance_id = data["instance_id"]
             if os.path.isfile(
-                f"logs/run_evaluation/{args.run_id}/test/{instance_id}/report.json"
+                f"{instance_log_dir(args.run_id, instance_id)}/report.json"
             ):
                 regression_dict[instance_id] = rewrite_report(
                     instance_id,
-                    f"logs/run_evaluation/{args.run_id}",
+                    args.run_id,
                     instance_test_dict,
+                    test_specs[instance_id],
                 )
             else:
                 regression_dict[instance_id] = []
@@ -207,8 +217,9 @@ def _run_regression(args):
             # save the list of passing tests
             save_passing_tests(
                 args.output_file,
-                os.path.join("logs", "run_evaluation", args.run_id),
+                args.run_id,
                 args.dataset,
+                args.instance_ids,
             )
 
 

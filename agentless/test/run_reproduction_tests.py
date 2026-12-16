@@ -4,7 +4,11 @@ import os
 
 from datasets import load_dataset
 
-from agentless.test.run_tests import run_reproduction_tests, txt_file_contains_string
+from agentless.test.run_tests import (
+    instance_log_dir,
+    run_reproduction_tests,
+    txt_file_contains_string,
+)
 from agentless.util.utils import load_jsonl
 
 execution_results = dict()
@@ -100,7 +104,9 @@ def _run_reproduction_tests(args):
             for data in data_lines:
                 instance_id = data["instance_id"]
                 expected_output = "Issue resolved"
-                path_to_log = f"logs/run_evaluation/{args.run_id}/test/{instance_id}/test_output.txt"
+                path_to_log = (
+                    f"{instance_log_dir(args.run_id, instance_id)}/test_output.txt"
+                )
                 if os.path.isfile(path_to_log):
                     passes_tests = txt_file_contains_string(
                         path_to_log, expected_output
