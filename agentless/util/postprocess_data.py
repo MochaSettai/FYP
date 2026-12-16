@@ -1,6 +1,7 @@
 import ast
 import os
 import re
+import shutil
 import subprocess
 import uuid
 from collections import OrderedDict
@@ -50,6 +51,12 @@ def check_code_differ_by_just_empty_lines(codes, prev_codes) -> bool:
 
 
 def lint_code(repo_playground, temp_name, code, prev_code="") -> tuple[bool, set, set]:
+    # flake8 is called through the shell; if it is missing, its output is empty
+    # and every patch would silently pass the lint check.
+    if shutil.which("flake8") is None:
+        raise RuntimeError(
+            "flake8 not found on PATH; activate .venv-wsl or pip install flake8"
+        )
 
     # Generate a temperary folder and add uuid to avoid collision
     repo_playground = os.path.join(repo_playground, str(uuid.uuid4()))

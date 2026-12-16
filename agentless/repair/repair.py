@@ -587,7 +587,7 @@ def post_process_raw_output(
 
         git_diff = fake_git_repo("playground", edited_files, contents, new_contents)
 
-        raw_git_diffs += "\n" + git_diff.replace("\ No newline at end of file\n", "")
+        raw_git_diffs += "\n" + git_diff.replace("\\ No newline at end of file\n", "")
 
         syntax_success = check_syntax(new_contents)
 

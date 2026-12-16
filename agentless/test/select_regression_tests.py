@@ -118,11 +118,19 @@ def select_test(instance_id, args, swe_bench_data, prev_o, passing_tests):
 
     logger.info(raw_output)
 
-    model_identified_tests = _parse_model_return_lines(raw_output)
+    model_identified_tests = {
+        line.strip().strip("`").strip()
+        for line in (_parse_model_return_lines(raw_output) or [])
+    }
+    model_identified_tests.discard("")
     subset_regression_tests = []
 
     for x in passing_tests:
-        if x not in model_identified_tests:
+        # Models often answer with the bare test name, e.g. "test_foo" for
+        # Django's "test_foo (app.tests.FooTests)", so accept either form.
+        if x not in model_identified_tests and (
+            x.split(" (")[0] not in model_identified_tests
+        ):
             subset_regression_tests.append(x)
 
     with open(args.output_file, "a") as f:
@@ -161,6 +169,9 @@ def select_tests(args):
     prev_o = load_jsonl(args.output_file) if os.path.exists(args.output_file) else []
 
     results = []
+
+    # only instances that have a passing-test list (it may cover a single instance)
+    instance_ids = [i for i in instance_ids if i in instance_test_dict]
 
     for instance_id in tqdm(instance_ids, total=len(instance_ids), colour="MAGENTA"):
         result = select_test(
